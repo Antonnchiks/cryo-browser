@@ -1,0 +1,139 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write   # нужно только чтобы приложить файлы к релизу при выпуске тега v*
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      QT_QPA_PLATFORM: offscreen
+      QTWEBENGINE_CHROMIUM_FLAGS: "--no-sandbox --disable-gpu"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: windows/requirements.txt
+
+      - name: Версия программы
+        id: ver
+        shell: pwsh
+        run: |
+          $m = Select-String -Path cryo_browser/state.py -Pattern 'VERSION = "([^"]+)"'
+          $v = $m.Matches[0].Groups[1].Value
+          "version=$v" >> $env:GITHUB_OUTPUT
+          Write-Host "Версия: $v"
+
+      - name: Зависимости
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r windows/requirements.txt
+          pip list
+
+      - name: Сборка PyInstaller
+        shell: pwsh
+        run: |
+          $a = @(
+            '--noconfirm', '--clean', '--windowed', '--name', 'CryoBrowser',
+            '--icon', 'cryo_browser/icon.ico',
+            '--paths', 'cryo_browser',
+            '--add-data', 'cryo_browser/icon.png;cryo_browser',
+            '--add-data', 'cryo_browser/icon.png;.',
+            '--add-data', 'cryo_browser/icon.ico;cryo_browser',
+            '--hidden-import', 'cryptography',
+            'windows/cryo_launcher.py'
+          )
+          pyinstaller @a
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller завершился с кодом $LASTEXITCODE" }
+          if (-not (Test-Path dist/CryoBrowser/CryoBrowser.exe)) { throw "CryoBrowser.exe не создан" }
+
+      - name: Самотест собранной программы
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'appdata-test'
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $out = Join-Path $env:RUNNER_TEMP 'selftest.txt'
+          $p = Start-Process dist/CryoBrowser/CryoBrowser.exe -ArgumentList '--selftest', $out -PassThru -Wait
+          if (Test-Path $out) { Get-Content $out } else { Write-Host "Файл результата не создан" }
+          if ($p.ExitCode -ne 0 -or -not (Select-String -Path $out -Pattern 'SELFTEST OK' -Quiet)) {
+            throw "Самотест не прошёл (код $($p.ExitCode))"
+          }
+
+      - name: Запуск обычным способом (10 секунд)
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'appdata-run'
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $p = Start-Process dist/CryoBrowser/CryoBrowser.exe -PassThru
+          Start-Sleep 10
+          if ($p.HasExited) { throw "Программа закрылась сама через <10 с, код $($p.ExitCode)" }
+          Stop-Process $p -Force
+
+      - name: Установщик (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) { $iscc = Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe' }
+          & $iscc "/DAppVer=${{ steps.ver.outputs.version }}" windows/cryo.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC завершился с кодом $LASTEXITCODE" }
+          Get-ChildItem dist/*.exe | Format-Table Name, Length
+
+      - name: Проверка установщика (тихая установка и самотест)
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          $setup = Get-Item "dist/CryoBrowser-Setup-${{ steps.ver.outputs.version }}.exe"
+          $dir = Join-Path $env:RUNNER_TEMP 'installed'
+          $p = Start-Process $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOICONS', "/DIR=$dir" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "Установщик завершился с кодом $($p.ExitCode)" }
+          if (-not (Test-Path "$dir/CryoBrowser.exe")) { throw "После установки нет CryoBrowser.exe" }
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP 'appdata-installed'
+          New-Item -ItemType Directory -Force $env:APPDATA | Out-Null
+          $out = Join-Path $env:RUNNER_TEMP 'selftest-installed.txt'
+          $q = Start-Process "$dir/CryoBrowser.exe" -ArgumentList '--selftest', $out -PassThru -Wait
+          if (Test-Path $out) { Get-Content $out }
+          if ($q.ExitCode -ne 0) { throw "Самотест установленной программы не прошёл" }
+
+      - name: Портативный zip
+        shell: pwsh
+        run: Compress-Archive -Path dist/CryoBrowser -DestinationPath "dist/CryoBrowser-portable-${{ steps.ver.outputs.version }}.zip"
+
+      - name: Файлы для скачивания
+        uses: actions/upload-artifact@v4
+        with:
+          name: CryoBrowser-Windows-${{ steps.ver.outputs.version }}
+          path: |
+            dist/CryoBrowser-Setup-*.exe
+            dist/CryoBrowser-portable-*.zip
+          if-no-files-found: error
+
+      - name: Журналы сборки (при сбое)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build/CryoBrowser/warn-CryoBrowser.txt
+            ${{ runner.temp }}/selftest*.txt
+          if-no-files-found: ignore
+
+      - name: Приложить к релизу (только для тегов v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/CryoBrowser-Setup-*.exe
+            dist/CryoBrowser-portable-*.zip
